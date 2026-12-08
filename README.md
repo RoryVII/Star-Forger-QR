@@ -1,7 +1,7 @@
 <div align="center">
   <img src="logo.png" alt="Star Forger Logo" width="110" />
 
-  # ✨ Star Forger — QR Generator
+  # ✨ Star Forger — Free QR Generator
   **Artisanal Multi-Gradient & Vector Shape QR Studio by [Rory](https://github.com/RoryVII)**
 
   [![Download Latest .EXE](https://img.shields.io/badge/⬇_Download_Windows_App-StarForger--QR.exe-EA580C?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/RoryVII/Star-Forger-QR/releases/latest/download/StarForger-QR.exe)
@@ -12,7 +12,7 @@
 
 ## 🔥 Overview
 
-**Star Forger** is a standalone desktop QR design studio built in Python. Instead of plain black-and-white blocks or locked paywalls, forge custom high-resolution QR codes locally with multi-stop gradients, custom vector data dots, styled corner eyes, and embedded center logos—packed into **one portable `.exe`** with zero installation required.
+**Star Forger** is an entirely free standalone desktop QR design studio built in Python. Instead of plain black-and-white blocks or locked paywalls, forge custom high-resolution QR codes locally with multi-stop gradients, custom vector data dots, styled corner eyes, and embedded center logos—packed into **one portable `.exe`** with zero installation required.
 
 <div align="center">
   <img src="screenshot.png" alt="Star Forger App Screenshot" width="820" />
