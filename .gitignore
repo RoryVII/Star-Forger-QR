@@ -1,0 +1,16 @@
+# PyInstaller build artifacts (the .exe goes in GitHub Releases instead!)
+build/
+dist/
+*.spec
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# OS & Editor junk
+.DS_Store
+Thumbs.db
+.vscode/
