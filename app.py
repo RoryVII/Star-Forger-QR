@@ -147,6 +147,7 @@ class StarForgerApp(ctk.CTk):
         # Locate & process logo
         self.star_logo_pil = self._load_brand_logo()
         self._set_window_icon()
+        self.after(200, self._apply_exe_icon)
 
         # State
         default_dl = Path.home() / "Downloads"
@@ -198,6 +199,13 @@ class StarForgerApp(ctk.CTk):
                 icon_img = self.star_logo_pil.resize((64, 64), Image.Resampling.LANCZOS)
                 self._tk_icon = tk.PhotoImage(data=self._pil_to_png_bytes(icon_img))
                 self.wm_iconphoto(True, self._tk_icon)
+            except Exception:
+                pass
+    def _apply_exe_icon(self):
+        ico_path = resource_path("logo.ico")
+        if ico_path.exists():
+            try:
+                self.iconbitmap(str(ico_path))
             except Exception:
                 pass
 
