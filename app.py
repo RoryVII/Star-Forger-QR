@@ -1,6 +1,6 @@
 from datetime import datetime
+import io
 import math
-import os
 from pathlib import Path
 import re
 import sys
@@ -97,36 +97,33 @@ def hex_to_rgb(hex_str: str) -> tuple[int, int, int]:
     return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
 
 
-def lerp_color(c1: tuple, c2: tuple, t: float) -> tuple[int, int, int]:
-    t = max(0.0, min(1.0, t))
-    return (
-        int(c1[0] + (c2[0] - c1[0]) * t),
-        int(c1[1] + (c2[1] - c1[1]) * t),
-        int(c1[2] + (c2[2] - c1[2]) * t),
-    )
-
-
 def prepare_transparent_star(img_path: Path) -> Image.Image | None:
-    """Loads the star image, knocks out pure/near-white background smoothly, and crops tight."""
+    """Fast C-level Pillow channel math to knock out pure/near-white backgrounds cleanly."""
     if not img_path.exists():
         return None
     try:
         img = Image.open(img_path).convert("RGBA")
-        datas = img.getdata()
-        new_data = []
-        for r, g, b, a in datas:
-            # Measure distance from pure white to create smooth anti-aliased alpha edges
-            whiteness = min(r, g, b)
-            max_c = max(r, g, b)
-            saturation = max_c - whiteness
-            if whiteness > 246 and saturation < 10:
-                new_data.append((r, g, b, 0))
-            elif whiteness > 232 and saturation < 18:
-                fade = int(a * ((246 - whiteness) / 14.0))
-                new_data.append((r, g, b, max(0, min(255, fade))))
-            else:
-                new_data.append((r, g, b, a))
-        img.putdata(new_data)
+        r, g, b, a = img.split()
+
+        min_rgb = ImageChops.darker(ImageChops.darker(r, g), b)
+        max_rgb = ImageChops.lighter(ImageChops.lighter(r, g), b)
+        sat = ImageChops.subtract(max_rgb, min_rgb)
+
+        white_fade_lut = [
+            255 if i <= 232 else (0 if i > 246 else int(255 * (246 - i) / 14.0))
+            for i in range(256)
+        ]
+        sat_keep_lut = [
+            0 if i < 10 else (255 if i >= 18 else int(255 * (i - 10) / 8.0))
+            for i in range(256)
+        ]
+
+        alpha_from_white = min_rgb.point(white_fade_lut)
+        alpha_from_sat = sat.point(sat_keep_lut)
+        bg_mask = ImageChops.lighter(alpha_from_white, alpha_from_sat)
+        final_alpha = ImageChops.multiply(a, bg_mask)
+
+        img.putalpha(final_alpha)
         bbox = img.getbbox()
         if bbox:
             img = img.crop(bbox)
@@ -139,10 +136,18 @@ class StarForgerApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("Star Forger - QR Generator by Rory")
-        self.geometry("1040x760")
-        self.minsize(960, 700)
+        self.title("Star Forger - QR Generator By RA")
+        self.geometry("1080x760")
+        self.minsize(940, 680)
         self.configure(fg_color=BG_MAIN)
+
+        # Caches & debounce handles
+        self._grad_cache: dict[tuple, Image.Image] = {}
+        self._font_cache: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
+        self._typing_job: str | None = None
+        self._resize_job: str | None = None
+        self._last_disp_size: tuple[int, int] = (0, 0)
+        self._preview_ctk_img: ctk.CTkImage | None = None
 
         # Locate & process logo
         self.star_logo_pil = self._load_brand_logo()
@@ -153,7 +158,6 @@ class StarForgerApp(ctk.CTk):
         default_dl = Path.home() / "Downloads"
         self.download_dir = default_dl if default_dl.exists() else Path.home()
         self.custom_logo_pil: Image.Image | None = None
-        self.custom_logo_name = "None"
         self.current_qr_pil: Image.Image | None = None
 
         # Color states
@@ -172,21 +176,18 @@ class StarForgerApp(ctk.CTk):
         self.logo_mode_var = ctk.StringVar(value="Star Forger Logo")
         self.logo_bg_var = ctk.StringVar(value="Circle Badge")
         self.frame_var = ctk.BooleanVar(value=True)
-        self.label_var = ctk.StringVar(value="")
         self.format_var = ctk.StringVar(value="PNG")
         self.res_var = ctk.StringVar(value="1200px (HD)")
 
         self._build_ui()
-        # Generate an immediate showcase QR on startup
+
+        # Populate default link and trigger initial render once layout settles
         self.url_entry.insert(0, "https://github.com/RoryVII")
+        self.update_idletasks()
         self.apply_preset("Prismatic Star")
 
     def _load_brand_logo(self) -> Image.Image | None:
-        candidates = [
-            "logo.png",
-            "Gemini_Generated_Image_apm59vapm59vapm5.png",
-        ]
-        for name in candidates:
+        for name in ("logo.png", "Gemini_Generated_Image_apm59vapm59vapm5.png"):
             p = resource_path(name)
             img = prepare_transparent_star(p)
             if img is not None:
@@ -201,6 +202,7 @@ class StarForgerApp(ctk.CTk):
                 self.wm_iconphoto(True, self._tk_icon)
             except Exception:
                 pass
+
     def _apply_exe_icon(self):
         ico_path = resource_path("logo.ico")
         if ico_path.exists():
@@ -211,43 +213,44 @@ class StarForgerApp(ctk.CTk):
 
     @staticmethod
     def _pil_to_png_bytes(img: Image.Image) -> bytes:
-        import io
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return buf.getvalue()
 
     # =========================================================================
-    # UI LAYOUT
+    # RESPONSIVE UI LAYOUT
     # =========================================================================
     def _build_ui(self):
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
         # --- TOP HEADER BAR ---
         header = ctk.CTkFrame(
             self, fg_color=BG_CARD, corner_radius=16,
             border_width=1, border_color=BORDER_WARM
         )
-        header.pack(fill="x", padx=20, pady=(16, 10))
+        header.grid(row=0, column=0, sticky="ew", padx=20, pady=(14, 10))
 
         header_inner = ctk.CTkFrame(header, fg_color="transparent")
-        header_inner.pack(fill="x", padx=18, pady=12)
+        header_inner.pack(fill="x", padx=18, pady=10)
 
-        # Brand Logo
         if self.star_logo_pil is not None:
-            ctk_logo = ctk.CTkImage(
+            self._header_logo_img = ctk.CTkImage(
                 light_image=self.star_logo_pil,
                 dark_image=self.star_logo_pil,
-                size=(50, 50),
+                size=(48, 48),
             )
-            ctk.CTkLabel(header_inner, image=ctk_logo, text="").pack(
+            ctk.CTkLabel(header_inner, image=self._header_logo_img, text="").pack(
                 side="left", padx=(0, 14)
             )
 
         title_col = ctk.CTkFrame(header_inner, fg_color="transparent")
-        title_col.pack(side="left")
+        title_col.pack(side="left", fill="x", expand=True)
 
         ctk.CTkLabel(
             title_col,
-            text="Star Forger - QR Generator by Rory",
-            font=ctk.CTkFont(size=22, weight="bold"),
+            text="Star Forger - QR Generator By RA",
+            font=ctk.CTkFont(size=21, weight="bold"),
             text_color=TEXT_CREAM,
         ).pack(anchor="w")
 
@@ -258,12 +261,11 @@ class StarForgerApp(ctk.CTk):
             text_color=TEXT_MUTED,
         ).pack(anchor="w")
 
-        # "Buy Me A Coffee? :3" Warm Yellow-Orange Button (anchored far right)
         coffee_btn = ctk.CTkButton(
             header_inner,
             text="Buy Me A Coffee? :3",
-            height=40,
-            corner_radius=20,
+            height=38,
+            corner_radius=19,
             fg_color=ACCENT_GOLD,
             hover_color=ACCENT_GOLD_HVR,
             text_color="#1C1008",
@@ -274,7 +276,6 @@ class StarForgerApp(ctk.CTk):
         )
         coffee_btn.pack(side="right", padx=(10, 0))
 
-        # Support note sitting directly to the left of the button, pointing right at it
         support_lbl = ctk.CTkLabel(
             header_inner,
             text="Enjoying the app? If you'd like to\nsupport my journey, you can right here  ───►",
@@ -283,10 +284,10 @@ class StarForgerApp(ctk.CTk):
             text_color=TEXT_MUTED,
         )
         support_lbl.pack(side="right", padx=(12, 2))
-        
-        # --- MAIN WORKSPACE (2 COLUMNS) ---
+
+        # --- MAIN WORKSPACE (2 PROPORTIONAL DYNAMIC COLUMNS) ---
         workspace = ctk.CTkFrame(self, fg_color="transparent")
-        workspace.pack(fill="both", expand=True, padx=20, pady=(0, 16))
+        workspace.grid(row=1, column=0, sticky="nsew", padx=20, pady=(0, 16))
         workspace.grid_columnconfigure(0, weight=3)
         workspace.grid_columnconfigure(1, weight=2)
         workspace.grid_rowconfigure(0, weight=1)
@@ -302,10 +303,11 @@ class StarForgerApp(ctk.CTk):
             scrollbar_button_hover_color=ACCENT_PRIMARY,
         )
         controls_card.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        controls_card.grid_columnconfigure(0, weight=1)
 
         self._build_controls(controls_card)
 
-        # RIGHT COLUMN: Live Preview & Export Dock
+        # RIGHT COLUMN: Dynamic Live Preview & Export Dock
         right_card = ctk.CTkFrame(
             workspace,
             fg_color=BG_CARD,
@@ -336,9 +338,10 @@ class StarForgerApp(ctk.CTk):
 
     def _build_controls(self, parent):
         # 1. URL / Link Input
-        self._section_title(parent, "1. Destination Link or Text", "Press Enter or Forge")
+        self._section_title(parent, "1. Destination Link or Text", "Updates live or press Enter")
         url_row = ctk.CTkFrame(parent, fg_color="transparent")
         url_row.pack(fill="x", padx=14, pady=(0, 6))
+        url_row.grid_columnconfigure(0, weight=1)
 
         self.url_entry = ctk.CTkEntry(
             url_row,
@@ -349,8 +352,9 @@ class StarForgerApp(ctk.CTk):
             border_color=BORDER_WARM,
             text_color=TEXT_CREAM,
         )
-        self.url_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.url_entry.grid(row=0, column=0, sticky="ew", padx=(0, 8))
         self.url_entry.bind("<Return>", lambda e: self.generate_qr())
+        self.url_entry.bind("<KeyRelease>", self._schedule_debounced_qr)
 
         ctk.CTkButton(
             url_row,
@@ -362,7 +366,7 @@ class StarForgerApp(ctk.CTk):
             hover_color=ACCENT_HOVER,
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self.generate_qr,
-        ).pack(side="right")
+        ).grid(row=0, column=1, sticky="e")
 
         # 2. One-Click Designer Presets
         self._section_title(parent, "2. Forge Theme Presets", "Instant creative styles")
@@ -370,11 +374,11 @@ class StarForgerApp(ctk.CTk):
         preset_grid.pack(fill="x", padx=14, pady=(0, 6))
         for idx, name in enumerate(PRESETS.keys()):
             r, c = divmod(idx, 4)
-            preset_grid.grid_columnconfigure(c, weight=1)
+            preset_grid.grid_columnconfigure(c, weight=1, uniform="preset_col")
             btn = ctk.CTkButton(
                 preset_grid,
                 text=name,
-                height=32,
+                height=34,
                 corner_radius=8,
                 fg_color=BG_INPUT,
                 hover_color=ACCENT_PRIMARY,
@@ -391,8 +395,12 @@ class StarForgerApp(ctk.CTk):
 
         grad_row = ctk.CTkFrame(parent, fg_color="transparent")
         grad_row.pack(fill="x", padx=14, pady=(0, 8))
+        grad_row.grid_columnconfigure(1, weight=1)
 
-        ctk.CTkLabel(grad_row, text="Gradient Flow:", text_color=TEXT_CREAM, font=ctk.CTkFont(size=12)).pack(side="left")
+        ctk.CTkLabel(
+            grad_row, text="Gradient Flow:", text_color=TEXT_CREAM, font=ctk.CTkFont(size=12)
+        ).grid(row=0, column=0, sticky="w")
+
         grad_menu = ctk.CTkOptionMenu(
             grad_row,
             variable=self.grad_var,
@@ -401,10 +409,9 @@ class StarForgerApp(ctk.CTk):
             button_color=ACCENT_PRIMARY,
             button_hover_color=ACCENT_HOVER,
             dropdown_fg_color=BG_CARD,
-            width=145,
             command=lambda _: self.generate_qr(),
         )
-        grad_menu.pack(side="left", padx=(8, 14))
+        grad_menu.grid(row=0, column=1, sticky="ew", padx=(8, 16))
 
         ctk.CTkCheckBox(
             grad_row,
@@ -416,9 +423,9 @@ class StarForgerApp(ctk.CTk):
             text_color=TEXT_CREAM,
             font=ctk.CTkFont(size=12),
             command=self.generate_qr,
-        ).pack(side="left")
+        ).grid(row=0, column=2, sticky="e")
 
-        # Color Swatch Pickers
+        # Responsive Color Swatch Pickers
         swatch_frame = ctk.CTkFrame(parent, fg_color=BG_INPUT, corner_radius=12)
         swatch_frame.pack(fill="x", padx=14, pady=(0, 6))
 
@@ -431,14 +438,13 @@ class StarForgerApp(ctk.CTk):
             ("bg", "Backdrop", self.bg_color),
         ]
         for idx, (key, label, col) in enumerate(swatch_defs):
-            swatch_frame.grid_columnconfigure(idx, weight=1)
+            swatch_frame.grid_columnconfigure(idx, weight=1, uniform="swatch_col")
             cell = ctk.CTkFrame(swatch_frame, fg_color="transparent")
-            cell.grid(row=0, column=idx, padx=6, pady=8)
+            cell.grid(row=0, column=idx, padx=5, pady=8, sticky="ew")
             ctk.CTkLabel(cell, text=label, font=ctk.CTkFont(size=11), text_color=TEXT_MUTED).pack()
             b = ctk.CTkButton(
                 cell,
                 text=col.upper(),
-                width=82,
                 height=30,
                 corner_radius=8,
                 fg_color=col,
@@ -449,7 +455,7 @@ class StarForgerApp(ctk.CTk):
                 font=ctk.CTkFont(size=10, weight="bold"),
                 command=lambda k=key: self.pick_color(k),
             )
-            b.pack(pady=(3, 0))
+            b.pack(fill="x", padx=2, pady=(3, 0))
             self.swatch_btns[key] = b
 
         eye_toggle_row = ctk.CTkFrame(parent, fg_color="transparent")
@@ -471,10 +477,13 @@ class StarForgerApp(ctk.CTk):
 
         shape_box = ctk.CTkFrame(parent, fg_color="transparent")
         shape_box.pack(fill="x", padx=14, pady=(0, 6))
+        shape_box.grid_columnconfigure(1, weight=1)
+        shape_box.grid_columnconfigure(3, weight=1)
 
-        ctk.CTkLabel(shape_box, text="Data Dots:", text_color=TEXT_CREAM, font=ctk.CTkFont(size=12)).grid(
-            row=0, column=0, sticky="w", pady=4
-        )
+        ctk.CTkLabel(
+            shape_box, text="Data Dots:", text_color=TEXT_CREAM, font=ctk.CTkFont(size=12)
+        ).grid(row=0, column=0, sticky="w", pady=4)
+
         ctk.CTkOptionMenu(
             shape_box,
             variable=self.module_var,
@@ -492,13 +501,13 @@ class StarForgerApp(ctk.CTk):
             button_color=ACCENT_PRIMARY,
             button_hover_color=ACCENT_HOVER,
             dropdown_fg_color=BG_CARD,
-            width=155,
             command=lambda _: self.generate_qr(),
-        ).grid(row=0, column=1, padx=(8, 20), pady=4, sticky="w")
+        ).grid(row=0, column=1, padx=(8, 16), pady=4, sticky="ew")
 
-        ctk.CTkLabel(shape_box, text="Corner Eyes:", text_color=TEXT_CREAM, font=ctk.CTkFont(size=12)).grid(
-            row=0, column=2, sticky="w", pady=4
-        )
+        ctk.CTkLabel(
+            shape_box, text="Corner Eyes:", text_color=TEXT_CREAM, font=ctk.CTkFont(size=12)
+        ).grid(row=0, column=2, sticky="w", pady=4)
+
         ctk.CTkOptionMenu(
             shape_box,
             variable=self.eye_style_var,
@@ -507,15 +516,16 @@ class StarForgerApp(ctk.CTk):
             button_color=ACCENT_PRIMARY,
             button_hover_color=ACCENT_HOVER,
             dropdown_fg_color=BG_CARD,
-            width=140,
             command=lambda _: self.generate_qr(),
-        ).grid(row=0, column=3, padx=(8, 0), pady=4, sticky="w")
+        ).grid(row=0, column=3, padx=(8, 0), pady=4, sticky="ew")
 
         # 5. Center Emblem & Decorative Frame
         self._section_title(parent, "5. Center Emblem & Outer Frame", "High error-correction safe")
 
         logo_row = ctk.CTkFrame(parent, fg_color="transparent")
         logo_row.pack(fill="x", padx=14, pady=(0, 6))
+        logo_row.grid_columnconfigure(0, weight=1)
+        logo_row.grid_columnconfigure(1, weight=1)
 
         ctk.CTkOptionMenu(
             logo_row,
@@ -525,9 +535,8 @@ class StarForgerApp(ctk.CTk):
             button_color=ACCENT_PRIMARY,
             button_hover_color=ACCENT_HOVER,
             dropdown_fg_color=BG_CARD,
-            width=170,
             command=self._on_logo_mode_change,
-        ).pack(side="left", padx=(0, 8))
+        ).grid(row=0, column=0, sticky="ew", padx=(0, 8))
 
         ctk.CTkOptionMenu(
             logo_row,
@@ -537,14 +546,13 @@ class StarForgerApp(ctk.CTk):
             button_color=BORDER_WARM,
             button_hover_color=ACCENT_PRIMARY,
             dropdown_fg_color=BG_CARD,
-            width=145,
             command=lambda _: self.generate_qr(),
-        ).pack(side="left", padx=(0, 8))
+        ).grid(row=0, column=1, sticky="ew", padx=(0, 8))
 
         ctk.CTkButton(
             logo_row,
             text="Upload Icon",
-            width=95,
+            width=100,
             height=28,
             corner_radius=8,
             fg_color=BG_INPUT,
@@ -553,10 +561,11 @@ class StarForgerApp(ctk.CTk):
             border_color=BORDER_WARM,
             font=ctk.CTkFont(size=12),
             command=self.upload_custom_logo,
-        ).pack(side="left")
+        ).grid(row=0, column=2, sticky="e")
 
         frame_row = ctk.CTkFrame(parent, fg_color="transparent")
         frame_row.pack(fill="x", padx=14, pady=(4, 16))
+        frame_row.grid_columnconfigure(1, weight=1)
 
         ctk.CTkCheckBox(
             frame_row,
@@ -568,51 +577,51 @@ class StarForgerApp(ctk.CTk):
             text_color=TEXT_CREAM,
             font=ctk.CTkFont(size=12),
             command=self.generate_qr,
-        ).pack(side="left", padx=(0, 14))
+        ).grid(row=0, column=0, sticky="w", padx=(0, 14))
 
         self.caption_entry = ctk.CTkEntry(
             frame_row,
             placeholder_text="Optional bottom badge text (e.g. SCAN ME)",
-            height=32,
+            height=34,
             corner_radius=8,
             fg_color=BG_INPUT,
             border_color=BORDER_WARM,
             text_color=TEXT_CREAM,
         )
-        self.caption_entry.pack(side="left", fill="x", expand=True)
-        self.caption_entry.bind("<KeyRelease>", lambda e: self.generate_qr())
+        self.caption_entry.grid(row=0, column=1, sticky="ew")
+        self.caption_entry.bind("<KeyRelease>", self._schedule_debounced_qr)
 
     def _build_preview_panel(self, parent):
+        # Pack bottom dock FIRST so Download button & folder settings are NEVER pushed off-screen
         ctk.CTkLabel(
             parent,
             text="Live Forge Preview",
             font=ctk.CTkFont(size=15, weight="bold"),
             text_color=ACCENT_GOLD,
-        ).pack(pady=(14, 6))
+        ).pack(side="top", pady=(14, 6))
 
-        # Preview Canvas Stage
-        self.preview_stage = ctk.CTkFrame(
+        self.status_lbl = ctk.CTkLabel(
             parent,
-            fg_color=BG_MAIN,
-            corner_radius=16,
-            border_width=1,
-            border_color=BORDER_WARM,
-            width=330,
-            height=345,
-        )
-        self.preview_stage.pack(padx=18, pady=4, fill="both", expand=True)
-        self.preview_stage.pack_propagate(False)
-
-        self.qr_preview_lbl = ctk.CTkLabel(
-            self.preview_stage,
-            text="Forging preview...",
+            text="Defaults to your Downloads folder",
+            font=ctk.CTkFont(size=11),
             text_color=TEXT_MUTED,
         )
-        self.qr_preview_lbl.place(relx=0.5, rely=0.5, anchor="center")
+        self.status_lbl.pack(side="bottom", pady=(2, 12))
 
-        # Export Settings Card
+        self.download_btn = ctk.CTkButton(
+            parent,
+            text="Download Forged QR",
+            height=44,
+            corner_radius=12,
+            fg_color=SUCCESS_GREEN,
+            hover_color=SUCCESS_HOVER,
+            font=ctk.CTkFont(size=15, weight="bold"),
+            command=self.save_qr,
+        )
+        self.download_btn.pack(side="bottom", fill="x", padx=18, pady=(2, 2))
+
         export_box = ctk.CTkFrame(parent, fg_color=BG_INPUT, corner_radius=12)
-        export_box.pack(fill="x", padx=18, pady=(10, 10))
+        export_box.pack(side="bottom", fill="x", padx=18, pady=(8, 8))
 
         # Folder Picker Row
         dir_row = ctk.CTkFrame(export_box, fg_color="transparent")
@@ -627,13 +636,14 @@ class StarForgerApp(ctk.CTk):
             text=self._short_path(self.download_dir),
             font=ctk.CTkFont(size=11),
             text_color=TEXT_MUTED,
+            anchor="w",
         )
-        self.path_lbl.pack(side="left", padx=6, fill="x", expand=True)
+        self.path_lbl.pack(side="left", padx=8, fill="x", expand=True)
 
         ctk.CTkButton(
             dir_row,
             text="Browse",
-            width=68,
+            width=72,
             height=26,
             corner_radius=8,
             fg_color=BORDER_WARM,
@@ -666,29 +676,102 @@ class StarForgerApp(ctk.CTk):
             button_hover_color=ACCENT_PRIMARY,
             dropdown_fg_color=BG_CARD,
             height=28,
-            width=150,
+            width=155,
         ).pack(side="right")
 
-        # Download Button
-        self.download_btn = ctk.CTkButton(
+        # Dynamic Preview Stage fills remaining middle space cleanly with locked propagation
+        self.preview_stage = ctk.CTkFrame(
             parent,
-            text="Download Forged QR",
-            height=46,
-            corner_radius=12,
-            fg_color=SUCCESS_GREEN,
-            hover_color=SUCCESS_HOVER,
-            font=ctk.CTkFont(size=15, weight="bold"),
-            command=self.save_qr,
+            fg_color=BG_MAIN,
+            corner_radius=16,
+            border_width=1,
+            border_color=BORDER_WARM,
         )
-        self.download_btn.pack(fill="x", padx=18, pady=(2, 4))
+        self.preview_stage.pack(side="top", fill="both", expand=True, padx=18, pady=(2, 4))
+        self.preview_stage.pack_propagate(False)
+        self.preview_stage.bind("<Configure>", self._on_preview_stage_resize)
 
-        self.status_lbl = ctk.CTkLabel(
-            parent,
-            text="Defaults to your Downloads folder",
-            font=ctk.CTkFont(size=11),
+        self.qr_preview_lbl = ctk.CTkLabel(
+            self.preview_stage,
+            text="Forging preview...",
             text_color=TEXT_MUTED,
         )
-        self.status_lbl.pack(pady=(0, 12))
+        self.qr_preview_lbl.pack(expand=True)
+
+    # =========================================================================
+    # DYNAMIC RESIZING (HIDPI-ACCURATE) & DEBOUNCING HANDLERS
+    # =========================================================================
+    def _schedule_debounced_qr(self, _event=None):
+        """Coalesces rapid typing into a single smooth render after 110ms."""
+        if self._typing_job is not None:
+            self.after_cancel(self._typing_job)
+        self._typing_job = self.after(110, self.generate_qr)
+
+    def _on_preview_stage_resize(self, _event=None):
+        """Debounces window resize events so scaling stays silky-smooth."""
+        if self._resize_job is not None:
+            self.after_cancel(self._resize_job)
+        self._resize_job = self.after(25, lambda: self._refresh_preview_widget(force=False))
+
+    def _get_logical_stage_size(self) -> tuple[float, float] | None:
+        """Returns preview_stage width & height in CustomTkinter logical pixels (fixes 125%/150% DPI zoom)."""
+        raw_w = self.preview_stage.winfo_width()
+        raw_h = self.preview_stage.winfo_height()
+        if raw_w < 60 or raw_h < 60:
+            return None
+
+        # Convert physical pixels -> logical CTk pixels accurately across Windows HiDPI settings
+        try:
+            logical_w = self.preview_stage._reverse_widget_scaling(raw_w)
+            logical_h = self.preview_stage._reverse_widget_scaling(raw_h)
+        except Exception:
+            try:
+                scale = float(ctk.ScalingTracker.get_widget_scaling(self.preview_stage))
+            except Exception:
+                scale = 1.0
+            logical_w = raw_w / max(1.0, scale)
+            logical_h = raw_h / max(1.0, scale)
+
+        return logical_w, logical_h
+
+    def _refresh_preview_widget(self, force: bool = True):
+        """Fits the QR cleanly inside preview_stage with crisp breathing margins on all 4 sides."""
+        self._resize_job = None
+        if self.current_qr_pil is None:
+            return
+
+        logical_dims = self._get_logical_stage_size()
+        if logical_dims is None:
+            # Window hasn't mapped yet—retry right after initial draw
+            self.after(40, lambda: self._refresh_preview_widget(force=True))
+            return
+
+        logical_w, logical_h = logical_dims
+
+        # Generous breathing margin (14% or at least 44 logical px total) so borders & corners never clip
+        pad_x = max(44.0, logical_w * 0.14)
+        pad_y = max(44.0, logical_h * 0.14)
+        avail_w = max(100.0, logical_w - pad_x)
+        avail_h = max(100.0, logical_h - pad_y)
+
+        img_w, img_h = self.current_qr_pil.size
+        fit_scale = min(avail_w / img_w, avail_h / img_h)
+        disp_w = max(80, int(img_w * fit_scale))
+        disp_h = max(80, int(img_h * fit_scale))
+
+        if not force and (
+            abs(disp_w - self._last_disp_size[0]) < 2
+            and abs(disp_h - self._last_disp_size[1]) < 2
+        ):
+            return
+
+        self._last_disp_size = (disp_w, disp_h)
+        self._preview_ctk_img = ctk.CTkImage(
+            light_image=self.current_qr_pil,
+            dark_image=self.current_qr_pil,
+            size=(disp_w, disp_h),
+        )
+        self.qr_preview_lbl.configure(image=self._preview_ctk_img, text="")
 
     # =========================================================================
     # INTERACTION HANDLERS
@@ -696,7 +779,7 @@ class StarForgerApp(ctk.CTk):
     @staticmethod
     def _ideal_text_color(hex_col: str) -> str:
         r, g, b = hex_to_rgb(hex_col)
-        lum = (0.299 * r + 0.587 * g + 0.114 * b)
+        lum = 0.299 * r + 0.587 * g + 0.114 * b
         return "#18100C" if lum > 145 else "#FFF7ED"
 
     def _update_swatch_ui(self, key: str, hex_col: str):
@@ -741,7 +824,13 @@ class StarForgerApp(ctk.CTk):
         self.bg_color = p["bg"]
         self.eye_color = p["eye"]
 
-        for k, val in [("c1", self.color1), ("c2", self.color2), ("c3", self.color3), ("eye", self.eye_color), ("bg", self.bg_color)]:
+        for k, val in (
+            ("c1", self.color1),
+            ("c2", self.color2),
+            ("c3", self.color3),
+            ("eye", self.eye_color),
+            ("bg", self.bg_color),
+        ):
             self._update_swatch_ui(k, val)
 
         self.grad_var.set(p["grad"])
@@ -779,7 +868,7 @@ class StarForgerApp(ctk.CTk):
 
     def _short_path(self, path: Path) -> str:
         s = str(path)
-        return s if len(s) <= 28 else f"...{s[-25:]}"
+        return s if len(s) <= 32 else f"...{s[-29:]}"
 
     def browse_folder(self):
         selected = filedialog.askdirectory(initialdir=self.download_dir)
@@ -789,80 +878,148 @@ class StarForgerApp(ctk.CTk):
             self.status_lbl.configure(text="Download destination updated.", text_color=ACCENT_GOLD)
 
     # =========================================================================
-    # CUSTOM VECTOR & MULTI-GRADIENT QR RENDERING ENGINE
+    # HIGH-SPEED CACHED VECTOR & MULTI-GRADIENT QR ENGINE
     # =========================================================================
     @staticmethod
     def _is_finder_eye(r: int, c: int, n: int) -> bool:
-        if r < 7 and c < 7:
-            return True
-        if r < 7 and c >= n - 7:
-            return True
-        if r >= n - 7 and c < 7:
-            return True
-        return False
+        return (r < 7 and c < 7) or (r < 7 and c >= n - 7) or (r >= n - 7 and c < 7)
 
     def _in_center_cutout(self, r: int, c: int, n: int, has_logo: bool) -> bool:
         if not has_logo or self.logo_bg_var.get() != "Clean Cutout":
             return False
-        center = (n - 1) / 2.0
+        center = (n - 1) * 0.5
         radius = n * 0.135
         return abs(r - center) <= radius and abs(c - center) <= radius
 
     def _build_gradient_image(self, size: int) -> Image.Image:
-        """Generates a smooth multi-stop RGB gradient surface."""
-        small = 320
-        grad = Image.new("RGB", (small, small))
-        px = grad.load()
+        """Fast cached multi-stop RGBA gradient generator."""
+        mode = self.grad_var.get()
+        use_three = self.use_c3_var.get()
+        cache_key = (size, mode, use_three, self.color1, self.color2, self.color3)
+
+        cached = self._grad_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
         c1 = hex_to_rgb(self.color1)
         c2 = hex_to_rgb(self.color2)
         c3 = hex_to_rgb(self.color3)
-        mode = self.grad_var.get()
-        use_three = self.use_c3_var.get()
 
-        for y in range(small):
-            ny = y / (small - 1)
-            for x in range(small):
-                nx = x / (small - 1)
-                if mode == "Solid":
-                    t = 0.0
-                elif mode == "Horizontal":
-                    t = nx
-                elif mode == "Vertical":
-                    t = ny
-                elif mode == "Diagonal":
-                    t = (nx + ny) / 2.0
-                elif mode == "Radial":
-                    dx, dy = nx - 0.5, ny - 0.5
-                    t = min(1.0, math.hypot(dx, dy) / 0.7071)
-                elif mode == "Conic Sweep":
-                    angle = math.atan2(ny - 0.5, nx - 0.5)
-                    t = (angle + math.pi) / (2.0 * math.pi)
-                else:
-                    t = nx
-
-                if mode == "Solid":
-                    col = c1
-                elif use_three:
-                    if mode == "Conic Sweep":
-                        # Seamless wrap-around 3-color wheel
-                        if t < 0.333:
-                            col = lerp_color(c1, c2, t / 0.333)
-                        elif t < 0.666:
-                            col = lerp_color(c2, c3, (t - 0.333) / 0.333)
-                        else:
-                            col = lerp_color(c3, c1, (t - 0.666) / 0.334)
+        if mode == "Solid":
+            result = Image.new("RGBA", (size, size), c1 + (255,))
+        elif mode in ("Horizontal", "Vertical"):
+            span = 256
+            strip_data = []
+            c1_r, c1_g, c1_b = c1
+            c2_r, c2_g, c2_b = c2
+            c3_r, c3_g, c3_b = c3
+            inv_span = 1.0 / (span - 1)
+            for i in range(span):
+                t = i * inv_span
+                if use_three:
+                    if t < 0.5:
+                        u = t * 2.0
+                        col = (
+                            int(c1_r + (c2_r - c1_r) * u),
+                            int(c1_g + (c2_g - c1_g) * u),
+                            int(c1_b + (c2_b - c1_b) * u),
+                        )
                     else:
-                        if t < 0.5:
-                            col = lerp_color(c1, c2, t * 2.0)
-                        else:
-                            col = lerp_color(c2, c3, (t - 0.5) * 2.0)
+                        u = (t - 0.5) * 2.0
+                        col = (
+                            int(c2_r + (c3_r - c2_r) * u),
+                            int(c2_g + (c3_g - c2_g) * u),
+                            int(c2_b + (c3_b - c2_b) * u),
+                        )
                 else:
-                    col = lerp_color(c1, c2, t)
+                    col = (
+                        int(c1_r + (c2_r - c1_r) * t),
+                        int(c1_g + (c2_g - c1_g) * t),
+                        int(c1_b + (c2_b - c1_b) * t),
+                    )
+                strip_data.append(col)
 
-                px[x, y] = col
+            strip = Image.new("RGB", (span, 1) if mode == "Horizontal" else (1, span))
+            strip.putdata(strip_data)
+            result = strip.resize((size, size), Image.Resampling.BICUBIC).convert("RGBA")
+        else:
+            small = 192
+            inv = 1.0 / (small - 1)
+            c1_r, c1_g, c1_b = c1
+            c2_r, c2_g, c2_b = c2
+            c3_r, c3_g, c3_b = c3
+            dc12_r, dc12_g, dc12_b = c2_r - c1_r, c2_g - c1_g, c2_b - c1_b
+            dc23_r, dc23_g, dc23_b = c3_r - c2_r, c3_g - c2_g, c3_b - c2_b
+            dc31_r, dc31_g, dc31_b = c1_r - c3_r, c1_g - c3_g, c1_b - c3_b
 
-        return grad.resize((size, size), Image.Resampling.BICUBIC)
+            buf = bytearray(small * small * 3)
+            idx = 0
+            hypot = math.hypot
+            atan2 = math.atan2
+            pi = math.pi
+            two_pi_inv = 1.0 / (2.0 * pi)
+
+            for y in range(small):
+                ny = y * inv
+                dy = ny - 0.5
+                for x in range(small):
+                    nx = x * inv
+                    if mode == "Diagonal":
+                        t = (nx + ny) * 0.5
+                    elif mode == "Radial":
+                        t = hypot(nx - 0.5, dy) * 1.41421356
+                        if t > 1.0:
+                            t = 1.0
+                    else:
+                        t = (atan2(dy, nx - 0.5) + pi) * two_pi_inv
+
+                    if use_three:
+                        if mode == "Conic Sweep":
+                            if t < 0.333333:
+                                u = t * 3.0
+                                r_v = int(c1_r + dc12_r * u)
+                                g_v = int(c1_g + dc12_g * u)
+                                b_v = int(c1_b + dc12_b * u)
+                            elif t < 0.666667:
+                                u = (t - 0.333333) * 3.0
+                                r_v = int(c2_r + dc23_r * u)
+                                g_v = int(c2_g + dc23_g * u)
+                                b_v = int(c2_b + dc23_b * u)
+                            else:
+                                u = (t - 0.666667) * 3.0
+                                if u > 1.0:
+                                    u = 1.0
+                                r_v = int(c3_r + dc31_r * u)
+                                g_v = int(c3_g + dc31_g * u)
+                                b_v = int(c3_b + dc31_b * u)
+                        else:
+                            if t < 0.5:
+                                u = t * 2.0
+                                r_v = int(c1_r + dc12_r * u)
+                                g_v = int(c1_g + dc12_g * u)
+                                b_v = int(c1_b + dc12_b * u)
+                            else:
+                                u = (t - 0.5) * 2.0
+                                r_v = int(c2_r + dc23_r * u)
+                                g_v = int(c2_g + dc23_g * u)
+                                b_v = int(c2_b + dc23_b * u)
+                    else:
+                        r_v = int(c1_r + dc12_r * t)
+                        g_v = int(c1_g + dc12_g * t)
+                        b_v = int(c1_b + dc12_b * t)
+
+                    buf[idx] = r_v
+                    buf[idx + 1] = g_v
+                    buf[idx + 2] = b_v
+                    idx += 3
+
+            grad = Image.frombytes("RGB", (small, small), bytes(buf))
+            result = grad.resize((size, size), Image.Resampling.BICUBIC).convert("RGBA")
+
+        if len(self._grad_cache) >= 16:
+            self._grad_cache.pop(next(iter(self._grad_cache)))
+        self._grad_cache[cache_key] = result
+        return result
 
     def _draw_module_shape(
         self,
@@ -876,9 +1033,10 @@ class StarForgerApp(ctk.CTk):
         c: int,
         n: int,
         has_logo: bool,
+        unit_poly: list[tuple[float, float]] | None = None,
     ):
-        cx = x0 + cell / 2.0
-        cy = y0 + cell / 2.0
+        cx = x0 + cell * 0.5
+        cy = y0 + cell * 0.5
 
         if shape == "Squares":
             draw.rectangle([x0, y0, x0 + cell, y0 + cell], fill=255)
@@ -897,35 +1055,20 @@ class StarForgerApp(ctk.CTk):
 
         elif shape == "Diamonds":
             pad = cell * 0.03
-            pts = [
-                (cx, y0 + pad),
-                (x0 + cell - pad, cy),
-                (cx, y0 + cell - pad),
-                (x0 + pad, cy),
-            ]
-            draw.polygon(pts, fill=255)
+            draw.polygon(
+                [
+                    (cx, y0 + pad),
+                    (x0 + cell - pad, cy),
+                    (cx, y0 + cell - pad),
+                    (x0 + pad, cy),
+                ],
+                fill=255,
+            )
 
-        elif shape == "Starlight":
-            # 4-point prismatic star inspired by the Star Forger crystal!
-            outer = cell * 0.54
-            inner = cell * 0.23
-            pts = []
-            for i in range(8):
-                ang = i * (math.pi / 4.0) - (math.pi / 2.0)
-                rad = outer if i % 2 == 0 else inner
-                pts.append((cx + math.cos(ang) * rad, cy + math.sin(ang) * rad))
-            draw.polygon(pts, fill=255)
-
-        elif shape == "Hexagons":
-            rad = cell * 0.50
-            pts = []
-            for i in range(6):
-                ang = math.radians(60 * i - 30)
-                pts.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
-            draw.polygon(pts, fill=255)
+        elif shape in ("Starlight", "Hexagons") and unit_poly is not None:
+            draw.polygon([(cx + dx, cy + dy) for dx, dy in unit_poly], fill=255)
 
         elif shape == "Hearts":
-            # Crisp geometric heart module
             w = cell * 0.46
             top_y = cy - w * 0.35
             bot_y = cy + w * 0.95
@@ -957,6 +1100,25 @@ class StarForgerApp(ctk.CTk):
             if dn:
                 draw.rectangle([x0 + pad, cy, x0 + cell - pad, y0 + cell], fill=255)
 
+    @staticmethod
+    def _precompute_shape_offsets(shape: str, cell: float) -> list[tuple[float, float]] | None:
+        if shape == "Starlight":
+            outer = cell * 0.54
+            inner = cell * 0.23
+            pts = []
+            for i in range(8):
+                ang = i * (math.pi / 4.0) - (math.pi / 2.0)
+                rad = outer if i % 2 == 0 else inner
+                pts.append((math.cos(ang) * rad, math.sin(ang) * rad))
+            return pts
+        if shape == "Hexagons":
+            rad = cell * 0.50
+            return [
+                (rad * math.cos(math.radians(60 * i - 30)), rad * math.sin(math.radians(60 * i - 30)))
+                for i in range(6)
+            ]
+        return None
+
     def _draw_finder_eye(self, draw: ImageDraw.ImageDraw, style: str, x0: float, y0: float, cell: float):
         s7 = 7.0 * cell
         if style == "Classic":
@@ -981,7 +1143,6 @@ class StarForgerApp(ctk.CTk):
             draw.ellipse([x0 + 2 * cell, y0 + 2 * cell, x0 + 5 * cell, y0 + 5 * cell], fill=255)
 
         elif style == "Diamond":
-            # Rounded outer cushion + crisp diamond core
             draw.rounded_rectangle([x0, y0, x0 + s7, y0 + s7], radius=cell * 1.6, fill=255)
             draw.rounded_rectangle(
                 [x0 + cell, y0 + cell, x0 + 6 * cell, y0 + 6 * cell], radius=cell * 1.0, fill=0
@@ -990,10 +1151,10 @@ class StarForgerApp(ctk.CTk):
             r_in = 1.75 * cell
             draw.polygon([(cx, cy - r_in), (cx + r_in, cy), (cx, cy + r_in), (cx - r_in, cy)], fill=255)
 
-    def _render_forged_qr(self, data: str, target_px: int = 1200) -> Image.Image:
+    def _render_forged_qr(self, data: str, target_px: int = 1200, is_preview: bool = False) -> Image.Image:
         qr = qrcode.QRCode(
             version=None,
-            error_correction=qrcode.constants.ERROR_CORRECT_H,  # Max 30% recovery for logos & shapes
+            error_correction=qrcode.constants.ERROR_CORRECT_H,
             box_size=10,
             border=0,
         )
@@ -1002,7 +1163,6 @@ class StarForgerApp(ctk.CTk):
         matrix = qr.get_matrix()
         n = len(matrix)
 
-        # Pick active logo
         logo_mode = self.logo_mode_var.get()
         active_logo = None
         if logo_mode == "Star Forger Logo" and self.star_logo_pil is not None:
@@ -1011,11 +1171,11 @@ class StarForgerApp(ctk.CTk):
             active_logo = self.custom_logo_pil
         has_logo = active_logo is not None
 
-        # Super-sample at high internal resolution for razor-sharp anti-aliased vectors
         caption = self.caption_entry.get().strip()
         quiet_modules = 3.2
         total_modules = n + quiet_modules * 2
-        internal_qr_px = 1400
+
+        internal_qr_px = 900 if is_preview else max(1400, target_px + 200)
         cell = internal_qr_px / total_modules
         offset = quiet_modules * cell
 
@@ -1030,43 +1190,47 @@ class StarForgerApp(ctk.CTk):
         mod_mask = Image.new("L", (internal_qr_px, internal_qr_px), 0)
         mod_draw = ImageDraw.Draw(mod_mask)
         shape = self.module_var.get()
+        unit_poly = self._precompute_shape_offsets(shape, cell)
 
         for r in range(n):
+            row_vals = matrix[r]
+            y0 = offset + r * cell
             for c in range(n):
-                if not matrix[r][c]:
+                if not row_vals[c]:
                     continue
                 if self._is_finder_eye(r, c, n):
                     continue
                 if self._in_center_cutout(r, c, n, has_logo):
                     continue
                 x0 = offset + c * cell
-                y0 = offset + r * cell
-                self._draw_module_shape(mod_draw, shape, x0, y0, cell, matrix, r, c, n, has_logo)
+                self._draw_module_shape(
+                    mod_draw, shape, x0, y0, cell, matrix, r, c, n, has_logo, unit_poly
+                )
 
         # 2. Build Finder Eyes Mask
         eye_mask = Image.new("L", (internal_qr_px, internal_qr_px), 0)
         eye_draw = ImageDraw.Draw(eye_mask)
         eye_style = self.eye_style_var.get()
-        for er, ec in [(0, 0), (0, n - 7), (n - 7, 0)]:
+        for er, ec in ((0, 0), (0, n - 7), (n - 7, 0)):
             self._draw_finder_eye(eye_draw, eye_style, offset + ec * cell, offset + er * cell, cell)
 
         # 3. Composite Gradient onto Modules & Eyes
-        grad_rgb = self._build_gradient_image(internal_qr_px).convert("RGBA")
+        grad_rgba = self._build_gradient_image(internal_qr_px)
 
         if self.custom_eye_color_var.get():
-            base_img.paste(grad_rgb, (0, 0), mod_mask)
+            base_img.paste(grad_rgba, (0, 0), mod_mask)
             eye_fill = Image.new("RGBA", (internal_qr_px, internal_qr_px), hex_to_rgb(self.eye_color) + (255,))
             base_img.paste(eye_fill, (0, 0), eye_mask)
         else:
             combined_mask = ImageChops.lighter(mod_mask, eye_mask)
-            base_img.paste(grad_rgb, (0, 0), combined_mask)
+            base_img.paste(grad_rgba, (0, 0), combined_mask)
 
         # 4. Embed Center Logo & Optional Backing Badge
         if has_logo:
             logo_max = int(n * cell * 0.24)
             badge_pad = int(logo_max * 0.18)
-            cx = int(internal_qr_px / 2)
-            cy = int(internal_qr_px / 2)
+            cx = internal_qr_px // 2
+            cy = internal_qr_px // 2
             badge_mode = self.logo_bg_var.get()
 
             overlay_draw = ImageDraw.Draw(base_img)
@@ -1078,7 +1242,7 @@ class StarForgerApp(ctk.CTk):
                     [cx - half_b, cy - half_b, cx + half_b, cy + half_b],
                     fill=bg_rgb + (255,),
                     outline=accent_col + (255,),
-                    width=max(4, int(cell * 0.22)),
+                    width=max(3, int(cell * 0.22)),
                 )
             elif badge_mode == "Rounded Badge":
                 overlay_draw.rounded_rectangle(
@@ -1086,7 +1250,7 @@ class StarForgerApp(ctk.CTk):
                     radius=int(half_b * 0.38),
                     fill=bg_rgb + (255,),
                     outline=accent_col + (255,),
-                    width=max(4, int(cell * 0.22)),
+                    width=max(3, int(cell * 0.22)),
                 )
 
             logo_copy = active_logo.copy()
@@ -1100,7 +1264,7 @@ class StarForgerApp(ctk.CTk):
             frame_mask = Image.new("L", (canvas_w, canvas_h), 0)
             f_draw = ImageDraw.Draw(frame_mask)
             margin = int(cell * 1.1)
-            stroke = max(8, int(cell * 0.42))
+            stroke = max(6, int(cell * 0.42))
 
             if self.frame_var.get():
                 f_draw.rounded_rectangle(
@@ -1112,7 +1276,10 @@ class StarForgerApp(ctk.CTk):
 
             if caption:
                 pill_h = int(extra_bottom * 0.68)
-                pill_w = min(canvas_w - margin * 4, max(int(canvas_w * 0.44), len(caption) * int(pill_h * 0.52)))
+                pill_w = min(
+                    canvas_w - margin * 4,
+                    max(int(canvas_w * 0.44), len(caption) * int(pill_h * 0.52)),
+                )
                 px0 = (canvas_w - pill_w) // 2
                 py0 = internal_qr_px - int(cell * 0.6)
                 f_draw.rounded_rectangle(
@@ -1121,7 +1288,12 @@ class StarForgerApp(ctk.CTk):
                     fill=255,
                 )
 
-            full_grad = self._build_gradient_image(max(canvas_w, canvas_h)).crop((0, 0, canvas_w, canvas_h)).convert("RGBA")
+            if canvas_h == canvas_w:
+                full_grad = grad_rgba
+            else:
+                full_grad = self._build_gradient_image(max(canvas_w, canvas_h)).crop(
+                    (0, 0, canvas_w, canvas_h)
+                )
             base_img.paste(full_grad, (0, 0), frame_mask)
 
             if caption:
@@ -1137,30 +1309,51 @@ class StarForgerApp(ctk.CTk):
                     anchor="mm",
                 )
 
-        # Downsample cleanly with LANCZOS for crisp final output
-        if canvas_w != target_px:
+        if not is_preview and canvas_w != target_px:
             scale = target_px / float(canvas_w)
             final_size = (target_px, int(canvas_h * scale))
             base_img = base_img.resize(final_size, Image.Resampling.LANCZOS)
 
         return base_img.convert("RGB")
 
-    @staticmethod
-    def _load_clean_font(size: int):
-        for font_name in ["segoeuib.ttf", "arialbd.ttf", "calibrib.ttf", "DejaVuSans-Bold.ttf"]:
+    def _load_clean_font(self, size: int):
+        cached = self._font_cache.get(size)
+        if cached is not None:
+            return cached
+        for font_name in ("segoeuib.ttf", "arialbd.ttf", "calibrib.ttf", "DejaVuSans-Bold.ttf"):
             try:
-                return ImageFont.truetype(font_name, size)
+                f = ImageFont.truetype(font_name, size)
+                self._font_cache[size] = f
+                return f
             except Exception:
                 continue
-        return ImageFont.load_default()
+        f = ImageFont.load_default()
+        self._font_cache[size] = f
+        return f
 
     # =========================================================================
     # GENERATE & DOWNLOAD
     # =========================================================================
     def generate_qr(self):
+        if self._typing_job is not None:
+            self.after_cancel(self._typing_job)
+            self._typing_job = None
+
         link = self.url_entry.get().strip()
         if not link:
             self.status_lbl.configure(text="Paste a URL or text above to forge!", text_color="#F87171")
+            return
+
+        try:
+            self.current_qr_pil = self._render_forged_qr(link, is_preview=True)
+            self._refresh_preview_widget(force=True)
+        except Exception as e:
+            self.status_lbl.configure(text=f"Render error: {e}", text_color="#F87171")
+
+    def save_qr(self):
+        link = self.url_entry.get().strip()
+        if not link:
+            self.status_lbl.configure(text="Paste a URL first before downloading!", text_color="#F87171")
             return
 
         res_text = self.res_var.get()
@@ -1171,31 +1364,9 @@ class StarForgerApp(ctk.CTk):
             target_px = 2000
 
         try:
-            self.current_qr_pil = self._render_forged_qr(link, target_px=target_px)
-            # Scale proportionally for preview card
-            w, h = self.current_qr_pil.size
-            max_disp = 295
-            scale = min(max_disp / w, max_disp / h)
-            disp_size = (int(w * scale), int(h * scale))
-
-            ctk_img = ctk.CTkImage(
-                light_image=self.current_qr_pil,
-                dark_image=self.current_qr_pil,
-                size=disp_size,
-            )
-            self.qr_preview_lbl.configure(image=ctk_img, text="")
+            export_img = self._render_forged_qr(link, target_px=target_px, is_preview=False)
         except Exception as e:
             self.status_lbl.configure(text=f"Render error: {e}", text_color="#F87171")
-
-    def save_qr(self):
-        link = self.url_entry.get().strip()
-        if not link:
-            self.status_lbl.configure(text="Paste a URL first before downloading!", text_color="#F87171")
-            return
-
-        # Re-render at exact chosen export resolution right before saving
-        self.generate_qr()
-        if self.current_qr_pil is None:
             return
 
         ext = self.format_var.get().lower()
@@ -1205,10 +1376,10 @@ class StarForgerApp(ctk.CTk):
 
         try:
             if ext == "jpg":
-                self.current_qr_pil.save(save_path, format="JPEG", quality=96, subsampling=0)
+                export_img.save(save_path, format="JPEG", quality=96, subsampling=0)
             else:
-                self.current_qr_pil.save(save_path, format="PNG", optimize=True)
-            self.status_lbl.configure(text=f"Saved: {filename}", text_color="#34D399")
+                export_img.save(save_path, format="PNG", optimize=True)
+            self.status_lbl.configure(text=f"Saved ({target_px}px): {filename}", text_color="#34D399")
         except Exception as e:
             self.status_lbl.configure(text=f"Save failed: {e}", text_color="#F87171")
 
