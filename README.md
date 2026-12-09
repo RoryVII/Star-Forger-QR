@@ -1,8 +1,8 @@
 <div align="center">
   <img src="logo.png" alt="Star Forger Logo" width="110" />
 
-  # ✨ Star Forger — Free QR Generator
-  **Artisanal Multi-Gradient & Vector Shape QR Studio by [Rory](https://github.com/RoryVII)**
+  # ✨ Star Forger — Free QR Generator By RA
+  **Artisanal Multi-Gradient & Vector Shape QR Studio by [Ramzi Azar (RA)](https://github.com/RoryVII)**
 
   [![Download Latest .EXE](https://img.shields.io/badge/⬇_Download_Windows_App-StarForger--QR.exe-EA580C?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/RoryVII/Star-Forger-QR/releases/latest/download/StarForger-QR.exe)
   [![Buy Me A Coffee](https://img.shields.io/badge/☕_Buy_Me_A_Coffee%3F_:3-Support_My_Journey-F59E0B?style=for-the-badge)](https://www.paypal.com/ncp/payment/VT3V6ALUF2UQA)
