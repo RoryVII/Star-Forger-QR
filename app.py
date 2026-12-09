@@ -7,6 +7,8 @@ import sys
 import tkinter as tk
 from tkinter import colorchooser, filedialog
 import webbrowser
+import ctypes
+import tempfile
 
 import customtkinter as ctk
 from PIL import Image, ImageChops, ImageDraw, ImageFont
@@ -134,6 +136,13 @@ def prepare_transparent_star(img_path: Path) -> Image.Image | None:
 
 class StarForgerApp(ctk.CTk):
     def __init__(self):
+        # Give Windows a unique taskbar AppUserModelID BEFORE creating the window
+        if sys.platform.startswith("win"):
+            try:
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("RA.StarForger.QRGenerator.1")
+            except Exception:
+                pass
+
         super().__init__()
 
         self.title("Star Forger - QR Generator By RA")
@@ -151,8 +160,11 @@ class StarForgerApp(ctk.CTk):
 
         # Locate & process logo
         self.star_logo_pil = self._load_brand_logo()
-        self._set_window_icon()
-        self.after(200, self._apply_exe_icon)
+        self._temp_ico_path: str | None = None
+        self._apply_window_icon()
+        # CustomTkinter sets its blue 'C' icon at 200ms; override right after at 250ms & 600ms
+        self.after(250, self._apply_window_icon)
+        self.after(600, self._apply_window_icon)
 
         # State
         default_dl = Path.home() / "Downloads"
@@ -194,23 +206,35 @@ class StarForgerApp(ctk.CTk):
                 return img
         return None
 
-    def _set_window_icon(self):
-        if self.star_logo_pil is not None:
-            try:
-                icon_img = self.star_logo_pil.resize((64, 64), Image.Resampling.LANCZOS)
-                self._tk_icon = tk.PhotoImage(data=self._pil_to_png_bytes(icon_img))
-                self.wm_iconphoto(True, self._tk_icon)
-            except Exception:
-                pass
-
-    def _apply_exe_icon(self):
+    def _apply_window_icon(self):
+        """Applies the crystal star icon to both the Windows title bar and taskbar."""
         ico_path = resource_path("logo.ico")
+        applied_ico = False
+
+        # 1. Try bundled/local logo.ico first
         if ico_path.exists():
             try:
-                self.iconbitmap(str(ico_path))
+                self.wm_iconbitmap(str(ico_path))
+                self.iconbitmap(default=str(ico_path))
+                applied_ico = True
+            except Exception:
+                applied_ico = False
+
+        # 2. Fallback: build a genuine multi-size .ico from logo.png if logo.ico is missing or invalid
+        if not applied_ico and self.star_logo_pil is not None:
+            try:
+                if self._temp_ico_path is None or not Path(self._temp_ico_path).exists():
+                    tmp = Path(tempfile.gettempdir()) / "starforger_brand_icon.ico"
+                    self.star_logo_pil.save(
+                        tmp,
+                        format="ICO",
+                        sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (256, 256)],
+                    )
+                    self._temp_ico_path = str(tmp)
+                self.wm_iconbitmap(self._temp_ico_path)
+                self.iconbitmap(default=self._temp_ico_path)
             except Exception:
                 pass
-
     @staticmethod
     def _pil_to_png_bytes(img: Image.Image) -> bytes:
         buf = io.BytesIO()
